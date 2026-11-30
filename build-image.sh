@@ -48,6 +48,7 @@ if [ "$off" = 1 ] && grep -qF "GH-IMAGE-OK-$nonce" "$console"; then
     ln -sfn "$base" "$state/base.qcow2.new"
     mv -T "$state/base.qcow2.new" "$state/base.qcow2"
     rm -f "$disk" "$seed" "$console"
+    cat "$lib"/guest/* "$lib/make-seed.py" | sha256sum > "$state/image-sources"
     echo "image $stamp, runner $version"
 else
     rm -f "$disk" "$seed" "$console"

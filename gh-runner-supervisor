@@ -48,11 +48,12 @@ def config():
         "NAME": "h1",
         "VCPUS": "12",
         "MEM_GB": "28",
-        # A job's cache disk becomes the snapshot when the job was a successful run of this workflow, started by a
-        # push to this branch of this repository.
+        # A job's cache disk becomes the snapshot when it was this job of this workflow, with success, in a run a
+        # push to this branch of this repository started.
         "CACHE_REPO": "leanEthereum/leanVM",
         "CACHE_BRANCH": "main",
         "CACHE_WORKFLOW": ".github/workflows/lean.yml",
+        "CACHE_JOB": "lean-vm-formalization",
     }
     try:
         for line in open(ETC + "/config"):
@@ -86,36 +87,58 @@ def api(conf, method, path="", body=None):
     return github(method, f"{conf['SCOPE']}/actions/runners{path}", body)
 
 
-def ran_trusted_job(conf, name):
-    """Whether GitHub says the runner `name` ran a job whose builds the snapshot may keep: a successful job of the
-    workflow, in a run a push to the branch started, on a commit that is in the branch. Nothing the VM says counts."""
+def why_not_kept(conf, name):
+    """None when GitHub says the snapshot may keep the builds of the runner `name`, else why not. It may when the
+    runner ran the job (`CACHE_JOB`) of the workflow, with success, in a run that a push to the branch started,
+    on a commit that was lately the branch's tip. Nothing the VM says counts, and a tag named as the branch does
+    not pass: its commit was never the branch's tip, unless it is the branch's own."""
     repo, branch, workflow = conf["CACHE_REPO"], conf["CACHE_BRANCH"], conf["CACHE_WORKFLOW"]
     if not repo:
-        return False
+        return "no snapshot is kept"
+    file = workflow.rsplit("/", 1)[-1]
+    runs = github("GET", f"repos/{repo}/actions/workflows/{file}/runs?branch={branch}&event=push&per_page=15")
+    for run in runs["workflow_runs"]:
+        if (run["event"], run["head_branch"], run["path"]) != ("push", branch, workflow):
+            continue
+        if run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo:
+            continue
+        for job in github("GET", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
+            if job.get("runner_name") != name:
+                continue
+            if job["name"] != conf["CACHE_JOB"]:
+                return f"its job was {job['name']}"
+            if job["status"] != "completed":
+                return WAIT
+            if job["conclusion"] != "success":
+                return f"its job ended in {job['conclusion']}"
+            tips = github("GET", f"repos/{repo}/activity?ref=refs/heads/{branch}&per_page=30")
+            if not any(tip["ref"] == f"refs/heads/{branch}" and tip["after"] == run["head_sha"] for tip in tips):
+                return "its commit was not lately the branch's tip"
+            return None
+    return f"it ran no job of {file} on a push to {branch}"
+
+
+WAIT = "GitHub has not recorded its job's end"
+
+
+def keeps_builds(conf, name):
+    """Whether the snapshot keeps the runner's builds (`why_not_kept`), asking again while GitHub is behind."""
+    why = WAIT
     for _ in range(12):
-        waiting = False
-        runs = github("GET", f"repos/{repo}/actions/runs?branch={branch}&event=push&per_page=10")["workflow_runs"]
-        for run in runs:
-            if (run["event"], run["head_branch"], run["path"]) != ("push", branch, workflow):
-                continue
-            if run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo:
-                continue
-            for job in github("GET", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
-                if job.get("runner_name") != name:
-                    continue
-                if job["status"] != "completed":
-                    waiting = True
-                    break
-                if job["conclusion"] != "success":
-                    return False
-                # A tag or a deleted branch of the same name does not pass: the commit is the branch's or behind it.
-                compared = github("GET", f"repos/{repo}/compare/{run['head_sha']}...{branch}")
-                return compared["status"] in ("ahead", "identical")
-            if waiting:
-                break
-        if not waiting:
-            return False
+        try:
+            why = why_not_kept(conf, name)
+        except Exception as error:
+            why = f"{WAIT}: {error}"
+        if why is None:
+            # A full store may have lost writes that the job did not see.
+            free = shutil.disk_usage(STATE + "/store").free
+            if free >= 4 << 30:
+                return True
+            why = f"the store has {free >> 20} MiB left"
+        if not why.startswith(WAIT):
+            break
         time.sleep(10)
+    log("runner", name, "builds not kept:", why)
     return False
 
 
@@ -196,15 +219,21 @@ def start_vm(conf, text, limit):
     shutil.chown(extra, "root", "ghrunner")
     os.chmod(disk, 0o600)
     # The cache disk: an instant copy (reflink) of the snapshot, the VM's own to write. The first one is empty.
-    if not os.path.exists(CACHE):
-        with open(CACHE + ".new", "wb") as file:
-            file.truncate(CACHE_BYTES)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "ghcache", CACHE + ".new"], check=True)
-        os.replace(CACHE + ".new", CACHE)
+    # Without it (a store that is not XFS, or full) the VM runs all the same, and its job builds from nothing.
     cache = JOB + "/cache.raw"
-    subprocess.run(["cp", "--reflink=always", CACHE, cache], check=True)
-    shutil.chown(cache, "ghrunner", "ghrunner")
-    os.chmod(cache, 0o600)
+    try:
+        if not os.path.exists(CACHE):
+            with open(CACHE + ".new", "wb") as file:
+                file.truncate(CACHE_BYTES)
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "ghcache", CACHE + ".new"], check=True)
+            os.replace(CACHE + ".new", CACHE)
+        subprocess.run(["cp", "--reflink=always", CACHE, cache], check=True)
+        shutil.chown(cache, "ghrunner", "ghrunner")
+        os.chmod(cache, 0o600)
+    except (OSError, subprocess.CalledProcessError) as error:
+        log("no cache disk:", error)
+        if os.path.exists(cache):
+            os.remove(cache)
     vm = subprocess.Popen(
         [LIB + "/run-vm.sh", UNIT, "ghrunner", "ghr-tap0", "52:54:00:67:68:01", conf["VCPUS"], conf["MEM_GB"],
          str(limit), JOB]
@@ -298,7 +327,7 @@ def loop(conf):
         try:
             reason = serve(conf, runner, name, jit)
             # Only a VM that ended by itself left its cache disk whole.
-            keep = reason == "the VM powered off" and ran_trusted_job(conf, name)
+            keep = reason == "the VM powered off" and keeps_builds(conf, name)
             log("runner", name, "ended:", reason + (", its builds kept" if keep else ""))
         except Exception as error:
             log("runner", name, "failed:", error)

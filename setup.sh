@@ -27,7 +27,10 @@ systemctl enable -q gh-runner-net.service gh-runner.service
 systemctl start gh-runner-net.service
 "$lib/net-up.sh"
 systemctl enable -q --now gh-runner-image.timer
-[ -e "$state/base.qcow2" ] || "$lib/build-image.sh"
+# A new image when there is none, or when what it is made of changed. The next VM starts from it.
+if [ ! -e "$state/base.qcow2" ] || [ "$(cat guest/* make-seed.py | sha256sum)" != "$(cat "$state/image-sources" 2> /dev/null)" ]; then
+    "$lib/build-image.sh"
+fi
 # Starts once /etc/gh-runner/token exists. A new supervisor is loaded by `systemctl restart gh-runner`, which ends
 # a running job.
 systemctl is-active -q gh-runner.service || systemctl start gh-runner.service

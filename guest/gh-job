@@ -7,9 +7,12 @@ jit=$(tr -d '\000\n' < /dev/disk/by-id/virtio-jitcfg 2> /dev/null)
 disk=/dev/disk/by-id/virtio-ghcache
 if [ -e "$disk" ]; then
     mkdir -p /cache
-    mount -o noatime,nodev,nosuid,discard "$disk" /cache 2> /dev/null \
-        || { mkfs.ext4 -q -F -m 0 -L ghcache "$disk" && mount -o noatime,nodev,nosuid,discard "$disk" /cache; } \
-        || rmdir /cache
+    # A write that fails stops the filesystem, and with it the job: no build is kept with a hole in it.
+    options=noatime,nodev,nosuid,discard,errors=remount-ro,data_err=abort
+    mount -t ext4 -o "$options" "$disk" /cache 2> /dev/null || {
+        echo "gh-job: the cache disk does not mount: made again, empty"
+        mkfs.ext4 -q -F -m 0 -L ghcache "$disk" && mount -t ext4 -o "$options" "$disk" /cache
+    } || rmdir /cache
 fi
 case $jit in
     '') echo "gh-job: no configuration" ;;
