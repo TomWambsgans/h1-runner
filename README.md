@@ -29,7 +29,7 @@ The supervisor starts once it has a token:
 ssh h1 'cat > /etc/gh-runner/token && chmod 600 /etc/gh-runner/token && systemctl restart gh-runner'
 ```
 
-The token: a fine-grained token on the organization `leanEthereum` with the organization permission *Self-hosted runners*, read and write, and nothing else. It creates and removes runners, and whoever steals it can register a runner that receives h1's jobs. It expires: the runner then stops, and `journalctl -u gh-runner` says "GitHub gave no runner". The organization needs a runner group that allows public repositories and is limited to `leanVM`; its id goes in the config.
+The token: a fine-grained token on the organization `leanEthereum` with the organization permission *Self-hosted runners*, read and write, and nothing else. It creates and removes runners, and whoever steals it can register a runner that receives h1's jobs. It expires: the runner then stops, and `journalctl -u gh-runner` says "GitHub gave no runner". `leanEthereum` is on GitHub's Free plan, which has only the Default runner group (id 1): in *Settings, Actions, Runner groups, Default*, limit it to the repository `leanVM` and allow public repositories.
 
 `/etc/gh-runner/config` (optional, `KEY=value` lines) overrides `SCOPE` (`orgs/leanEthereum`), `GROUP_ID` (the runner group, `1`), `LABELS` (`self-hosted,linux,x64,h1`), `NAME`, `VCPUS`, `MEM_GB`. `SCOPE=repos/leanEthereum/leanVM` makes a repository runner, but its token needs *Administration*, which also deletes the repository and changes its settings: do not put that one on h1.
 
