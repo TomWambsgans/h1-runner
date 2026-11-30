@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Keeps one GitHub Actions runner waiting, each in a fresh VM that runs one job and is deleted (README.md).
+
+Without arguments it loops. `--jit-stdin` runs one VM on a JIT configuration read from stdin, with no token on this
+machine. `--selftest [HOST_IP...]` boots one VM that reports what a job can reach."""
+import fcntl
+import glob
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+LIB = "/usr/local/lib/gh-runner"
+STATE = "/var/lib/gh-runner"
+# Root's folder: the VM's user writes the files it owns in it and can add or replace none.
+JOB = STATE + "/store/job"
+LOGS = "/var/log/gh-runner"
+ETC = "/etc/gh-runner"
+UNIT = "gh-runner-vm"
+# The store grows to its full size at most: no VM starts unless the host has room for that, and this much more.
+MARGIN = 6 << 30
+JOB_LIMIT = 6 * 3600 + 1800
+# An idle runner is replaced after this long, so it never runs an outdated runner or image.
+IDLE_LIMIT = 20 * 3600
+LOG_BYTES = 20_000_000
+LOGS_KEPT = 50
+
+
+def log(*words):
+    print(*words, flush=True)
+
+
+def config():
+    conf = {
+        "SCOPE": "orgs/leanEthereum",
+        "GROUP_ID": "1",
+        "LABELS": "self-hosted,linux,x64,h1",
+        "NAME": "h1",
+        "VCPUS": "12",
+        "MEM_GB": "28",
+    }
+    try:
+        for line in open(ETC + "/config"):
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                conf[key.strip()] = value.strip()
+    except FileNotFoundError:
+        pass
+    return conf
+
+
+def api(conf, method, path="", body=None):
+    token = open(ETC + "/token").read().strip()
+    request = urllib.request.Request(
+        f"https://api.github.com/{conf['SCOPE']}/actions/runners{path}",
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "gh-runner-supervisor",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = response.read()
+    return json.loads(data) if data else None
+
+
+def runner_state(conf, runner):
+    """`busy`, `idle`, `gone` (GitHub removed it: its job is over) or None when GitHub does not answer."""
+    try:
+        return "busy" if api(conf, "GET", f"/{runner}")["busy"] else "idle"
+    except urllib.error.HTTPError as error:
+        return "gone" if error.code == 404 else None
+    except Exception:
+        return None
+
+
+def firewall():
+    return subprocess.run(["nft", "list", "table", "inet", "ghrunner"], capture_output=True).returncode == 0
+
+
+def room():
+    image = os.stat(STATE + "/store.img")
+    return shutil.disk_usage(STATE).free >= image.st_size - image.st_blocks * 512 + MARGIN
+
+
+def remove_old_images():
+    # A build's own image, not yet current, is younger than this.
+    current = os.path.realpath(STATE + "/base.qcow2")
+    for path in glob.glob(STATE + "/base-*.qcow2"):
+        if path != current and time.time() - os.path.getmtime(path) > 3600:
+            os.remove(path)
+
+
+def cleanup(name=None):
+    """Ends the VM and removes all it wrote, keeping its console's first bytes as `name`'s log."""
+    subprocess.run(["systemctl", "stop", UNIT], capture_output=True)
+    # What the VM left in the connection table would count against the next one.
+    subprocess.run(["conntrack", "-D", "-s", "172.31.250.2"], capture_output=True)
+    if name:
+        try:
+            # The VM's user owns this file: read it as a regular file, never through a link.
+            source = os.open(JOB + "/console.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(source, "rb") as console, open(f"{LOGS}/{name}.log", "wb") as kept:
+                kept.write(console.read(LOG_BYTES))
+        except OSError:
+            pass
+    for file in ("disk.qcow2", "config", "console.log"):
+        try:
+            os.remove(f"{JOB}/{file}")
+        except FileNotFoundError:
+            pass
+    for path in sorted(glob.glob(LOGS + "/*.log"), key=os.path.getmtime)[:-LOGS_KEPT]:
+        os.remove(path)
+    remove_old_images()
+
+
+def start_vm(conf, text, limit):
+    """A VM on a fresh disk over the current image, with `text` on its configuration disk."""
+    cleanup()
+    base = os.path.realpath(STATE + "/base.qcow2")
+    disk, extra, console = JOB + "/disk.qcow2", JOB + "/config", JOB + "/console.log"
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, disk], check=True)
+    data = text.encode()
+    for path, mode, content in ((extra, 0o640, data + bytes(-len(data) % 512)), (console, 0o600, b"")):
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode), "wb") as file:
+            file.write(content)
+    shutil.chown(disk, "ghrunner", "ghrunner")
+    shutil.chown(console, "ghrunner", "ghrunner")
+    shutil.chown(extra, "root", "ghrunner")
+    os.chmod(disk, 0o600)
+    vm = subprocess.Popen(
+        [LIB + "/run-vm.sh", UNIT, "ghrunner", "ghr-tap0", "52:54:00:67:68:01", conf["VCPUS"], conf["MEM_GB"],
+         str(limit), JOB]
+    )
+    return base, vm
+
+
+def once(conf, text, name, limit):
+    try:
+        _, vm = start_vm(conf, text, limit)
+        vm.wait()
+    finally:
+        cleanup(name)
+    return f"{LOGS}/{name}.log"
+
+
+def serve(conf, runner, name, jit):
+    """One runner's VM, until its job is over. Returns why it ended."""
+    started = time.time()
+    base, vm = start_vm(conf, jit, IDLE_LIMIT + JOB_LIMIT + 600)
+    log("runner", name, "waits for a job")
+    busy_since = gone_since = None
+    while True:
+        try:
+            vm.wait(timeout=30)
+            return "the VM powered off"
+        except subprocess.TimeoutExpired:
+            pass
+        if not firewall():
+            return "the firewall is gone"
+        state, now = runner_state(conf, runner), time.time()
+        if state == "busy":
+            busy_since = busy_since or now
+            if now - busy_since > JOB_LIMIT:
+                return "the job passed its time limit"
+        elif state == "gone":
+            # The VM powers off after its job. One that does not is stopped.
+            gone_since = gone_since or now
+            if now - gone_since > 90:
+                return "the job is over and the VM stayed"
+        elif state == "idle":
+            stale = (
+                os.path.exists(ETC + "/paused")
+                or os.path.realpath(STATE + "/base.qcow2") != base
+                or now - started > IDLE_LIMIT
+            )
+            if stale:
+                try:
+                    # GitHub refuses to remove a runner that took a job meanwhile.
+                    api(conf, "DELETE", f"/{runner}")
+                    return "idle, replaced"
+                except Exception:
+                    pass
+
+
+def loop(conf):
+    while True:
+        if os.path.exists(ETC + "/paused"):
+            remove_old_images()
+            time.sleep(30)
+            continue
+        problem = (
+            "no image yet: run build-image.sh" * (not os.path.exists(STATE + "/base.qcow2"))
+            or "the firewall is not loaded: start gh-runner-net" * (not firewall())
+            or "not enough free disk for a VM" * (not room())
+        )
+        if problem:
+            log(problem)
+            time.sleep(300)
+            continue
+        name = f"{conf['NAME']}-{secrets.token_hex(4)}"
+        try:
+            made = api(
+                conf,
+                "POST",
+                "/generate-jitconfig",
+                {
+                    "name": name,
+                    "runner_group_id": int(conf["GROUP_ID"]),
+                    "labels": conf["LABELS"].split(","),
+                    "work_folder": "_work",
+                },
+            )
+            runner, jit = made["runner"]["id"], made["encoded_jit_config"]
+        except Exception as error:
+            log("GitHub gave no runner:", error)
+            time.sleep(120)
+            continue
+        started = time.time()
+        try:
+            log("runner", name, "ended:", serve(conf, runner, name, jit))
+        except Exception as error:
+            log("runner", name, "failed:", error)
+        finally:
+            cleanup(name)
+            try:
+                api(conf, "DELETE", f"/{runner}")
+            except Exception:
+                pass
+        if time.time() - started < 120:
+            time.sleep(60)
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    lock = open("/run/gh-runner.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("another gh-runner-supervisor holds the job VM")
+    conf = config()
+    if sys.argv[1:2] == ["--jit-stdin"]:
+        print("console:", once(conf, sys.stdin.read().strip(), "manual-" + secrets.token_hex(4), JOB_LIMIT))
+    elif sys.argv[1:2] == ["--selftest"]:
+        path = once(conf, " ".join(["SELFTEST"] + sys.argv[2:]), "selftest-" + secrets.token_hex(4), 600)
+        lines = [line.strip() for line in open(path, errors="replace") if "SELFTEST " in line]
+        print("\n".join(lines) if lines else f"no result: see {path}")
+    else:
+        loop(conf)
+
+
+main()

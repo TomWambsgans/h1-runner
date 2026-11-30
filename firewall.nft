@@ -1,0 +1,48 @@
+# What a runner VM may reach (README.md): the web and two public resolvers, at a bounded rate. Not the host, not
+# the other VM, not a private range. Loaded by net-up.sh, which defines `uplink`.
+table inet ghrunner
+delete table inet ghrunner
+table inet ghrunner {
+    # The VMs' NAT turns connection tracking on for the whole host: the host's own services stay out of it, so a
+    # VM cannot fill the table under them.
+    chain raw_in {
+        type filter hook prerouting priority raw; policy accept;
+        iifname "lo" notrack
+        iifname $uplink tcp dport { 22, 80, 443 } notrack
+    }
+    chain raw_out {
+        type filter hook output priority raw; policy accept;
+        oifname "lo" notrack
+        oifname $uplink tcp sport { 22, 80, 443 } notrack
+    }
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "ghr-tap*" drop
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state invalid drop
+        iifname "ghr-tap0" ip saddr 172.31.250.2 jump vm_out
+        iifname "ghr-tap1" ip saddr 172.31.250.6 jump vm_out
+        iifname $uplink oifname "ghr-tap*" ct state established,related accept
+    }
+    chain vm_out {
+        oifname != $uplink drop
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+        ct state new limit rate over 200/second burst 400 packets drop
+        ct count over 4096 drop
+        limit rate over 25 mbytes/second burst 50 mbytes drop
+        tcp dport { 80, 443 } accept
+        ip daddr { 1.1.1.1, 9.9.9.9 } meta l4proto { tcp, udp } th dport 53 accept
+        drop
+    }
+}
+table ip ghrunner_nat
+delete table ip ghrunner_nat
+table ip ghrunner_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        # Never from a port of the host's own services, which are not tracked.
+        ip saddr 172.31.250.0/24 oifname $uplink meta l4proto { tcp, udp } masquerade to :32768-60999
+    }
+}

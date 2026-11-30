@@ -1,0 +1,9 @@
+[Unit]
+Description=GitHub runner VMs: rebuild the image
+Requires=gh-runner-net.service
+After=gh-runner-net.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90min
+ExecStart=/usr/local/lib/gh-runner/build-image.sh

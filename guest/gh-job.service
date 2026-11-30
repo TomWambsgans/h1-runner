@@ -1,0 +1,12 @@
+[Unit]
+Description=One GitHub Actions job, then power off
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/gh-job
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

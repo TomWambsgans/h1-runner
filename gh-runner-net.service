@@ -1,0 +1,13 @@
+[Unit]
+Description=GitHub runner VMs: network links, firewall and disk space
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/gh-runner/net-up.sh
+ExecStop=/usr/local/lib/gh-runner/net-down.sh
+
+[Install]
+WantedBy=multi-user.target
