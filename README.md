@@ -8,7 +8,8 @@ A self-hosted GitHub Actions runner for `leanEthereum/leanVM` on h1 (`77.42.5.36
 - **The VM** (`run-vm.sh`, `qemu.sh`): QEMU with KVM, 12 vCPUs on CPUs 2-7 and 10-15 at low priority, 28 GiB, no nested virtualization. Its disk is a fresh copy-on-write layer over the image: 80 GiB in the VM, of which the store holds about 56 GiB of written data. QEMU runs as the unprivileged user `ghrunner`, in a systemd unit whose filesystem holds only `/usr`, the images (read-only) and the VM's own folder: no `/etc`, `/root`, `/home`, `/srv`, `/run`.
 - **In the VM** (`guest/gh-job`): the account `runner` (uid 1001, passwordless `sudo` and a systemd user session, as on GitHub's runners) runs GitHub's runner on the one-job configuration, then the VM powers off.
 - **Network** (`net-up.sh`, `firewall.nft`): each VM has a point-to-point link to the host and a fixed address. It reaches the web (TCP 80 and 443) and two public DNS resolvers, with at most 4096 connections, 200 new ones a second and 25 MB/s of upload. It reaches nothing on the host, not the other VM, no private range, no other port (no SSH, no mail), and has no IPv6. The host's own services (22, 80, 443, loopback) stay out of connection tracking, so a VM cannot fill the table under them.
-- **Disk** (`net-up.sh`): everything a VM writes is in a 60 GiB filesystem of its own (`/var/lib/gh-runner/store`, formatted at each mount), in folders that belong to root. No VM starts unless the host has room for that filesystem to fill, plus 6 GiB.
+- **Disk** (`net-up.sh`): everything a VM writes is in a 140 GiB filesystem of its own (`/var/lib/gh-runner/store`, XFS), in folders that belong to root. No VM starts unless the host has room for that filesystem to fill, plus 6 GiB.
+- **Build cache**: a job's VM has a second disk, mounted at `/cache`, where a workflow keeps what is slow to rebuild (leanVM's `lean.yml` keeps its Lake builds there). It is an instant private copy (an XFS reflink) of a snapshot, `store/cache/trusted.raw`. When the VM powers off, the supervisor asks GitHub what that runner ran: the copy becomes the snapshot only after a successful job of `.github/workflows/lean.yml`, in a run a push to `main` of `leanEthereum/leanVM` started, on a commit that is in `main` (`CACHE_REPO`, `CACHE_BRANCH`, `CACHE_WORKFLOW` in the config). Any other job's copy is deleted. The host never reads the disk's contents.
 - **The image** (`build-image.sh`, weekly by `gh-runner-image.timer`): Ubuntu 24.04's cloud image, checked against Canonical's signed checksum, with build tools and the latest GitHub runner (`guest/provision.sh`). Its build VM has its own user (`ghbuild`), folder and network link, so it runs beside a job that can reach none of them. The next VM starts from the new image.
 - An idle runner is replaced after 20 hours and after an image build, so it never runs outdated software.
 
@@ -31,7 +32,7 @@ ssh h1 'cat > /etc/gh-runner/token && chmod 600 /etc/gh-runner/token && systemct
 
 The token: a fine-grained token on the organization `leanEthereum` with the organization permission *Self-hosted runners*, read and write, and nothing else. It creates and removes runners, and whoever steals it can register a runner that receives h1's jobs. It expires: the runner then stops, and `journalctl -u gh-runner` says "GitHub gave no runner". The runner is in its own runner group, `h1` (id 7, `GROUP_ID=7` in the config), limited to the repository `leanVM` with public repositories allowed. The Default group holds other runners of the organization and stays as it is. The token itself can create such a group: `POST /orgs/leanEthereum/actions/runner-groups` with `visibility: selected`, `selected_repository_ids` and `allows_public_repositories: true`.
 
-`/etc/gh-runner/config` (optional, `KEY=value` lines) overrides `SCOPE` (`orgs/leanEthereum`), `GROUP_ID` (the runner group, `1` unless set), `LABELS` (`self-hosted,linux,x64,h1`), `NAME`, `VCPUS`, `MEM_GB`. `SCOPE=repos/leanEthereum/leanVM` makes a repository runner, but its token needs *Administration*, which also deletes the repository and changes its settings: do not put that one on h1.
+`/etc/gh-runner/config` (optional, `KEY=value` lines) overrides `SCOPE` (`orgs/leanEthereum`), `GROUP_ID` (the runner group, `1` unless set), `LABELS` (`self-hosted,linux,x64,h1`), `NAME`, `VCPUS`, `MEM_GB`. `CACHE_REPO=` (empty) keeps no snapshot. `SCOPE=repos/leanEthereum/leanVM` makes a repository runner, but its token needs *Administration*, which also deletes the repository and changes its settings: do not put that one on h1.
 
 ## Using it in a workflow
 
@@ -49,6 +50,7 @@ There is one VM at a time: jobs that ask for `h1` queue.
 - **Check what a job can reach:** `systemctl stop gh-runner`, `gh-runner-supervisor --selftest 77.42.5.36`, `systemctl start gh-runner`.
 - **One job without a token on h1,** from a machine whose `gh` administers the repository: `gh api -X POST repos/leanEthereum/leanVM/actions/runners/generate-jitconfig -f name=h1-manual -F runner_group_id=1 -f 'labels[]=self-hosted' -f 'labels[]=h1' --jq .encoded_jit_config | ssh h1 /usr/local/lib/gh-runner/gh-runner-supervisor --jit-stdin`.
 - **Logs:** `journalctl -u gh-runner`; each VM's console in `/var/log/gh-runner/`. A console holds what the job printed: read it with `less`, not `cat`.
+- **Empty the build cache:** `touch /etc/gh-runner/paused`, wait for the VM to end, `rm /var/lib/gh-runner/store/cache/trusted.raw`, resume. The next build of `main` fills it.
 - **Stop it:** `systemctl disable --now gh-runner`. Remove the network and the store too: `systemctl disable --now gh-runner-net`.
 
 ## What it protects, and what not
@@ -56,9 +58,11 @@ There is one VM at a time: jobs that ask for `h1` queue.
 - Job code runs only in the VM. It cannot read or write the host, reach ots.golf's local services, or stay after its job: the supervisor ends a VM whose job GitHub reports over.
 - The token never enters a VM. A VM gets a configuration that is spent once its job starts.
 - A job cannot fill the host's disk or its connection table.
+- A pull request's job cannot change the build cache later jobs start from: it writes a copy that is deleted. What a job says about itself decides nothing: GitHub's record of the run does.
 - Not protected:
   - A job uses h1's address on the web, within the limits above, for up to 6 h 30.
   - A job shares the machine: 12 of 16 CPU threads at low priority, up to 30 GiB of 61, and the disk's throughput. A heavy job can slow ots.golf.
   - A flaw in KVM or QEMU would give a job the host as `ghrunner`: that account sees `/usr` and the images, and writes only the job's own folder.
+  - The build cache is as trustworthy as `main`: a commit merged there, or an action its workflow uses, can leave a wrong build that later jobs reuse, until the cache is emptied. GitHub's own cache has the same limit.
   - Whoever can run a workflow in the repository can use the runner: everyone with write access, and any pull request a maintainer approves.
   - `nft flush ruleset` (a firewall tool installed later) removes the rules. The supervisor checks them every 30 seconds and ends the VM if they are gone.

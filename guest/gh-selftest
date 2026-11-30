@@ -5,6 +5,7 @@ say() { echo "SELFTEST $1: $2"; }
 say "resources" "$(nproc) cpus, $(free -g | awk 'NR==2{print $2}') GiB, $(df -h --output=avail / | tail -1 | tr -d ' ') free on /"
 say "sudo" "$(sudo -u runner sudo -n id -un 2>&1)"
 say "user scope" "$(sudo -u runner -H env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemd-run --user --scope --quiet --collect -p MemoryMax=1G true 2>&1 && echo ok)"
+say "cache disk" "$(mountpoint -q /cache && df -h --output=avail /cache | tail -1 | tr -d " " || echo none)"
 say "dns" "$(getent hosts github.com > /dev/null 2>&1 && echo resolves || echo fails)"
 say "https://github.com" "$(curl -sS -m 15 -o /dev/null -w '%{http_code}' https://github.com 2>&1)"
 say "outbound ssh (github.com:22)" "$(open github.com 22)"

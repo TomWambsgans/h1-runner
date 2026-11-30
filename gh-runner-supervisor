@@ -10,6 +10,7 @@ import os
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -29,6 +30,9 @@ JOB_LIMIT = 6 * 3600 + 1800
 # An idle runner is replaced after this long, so it never runs an outdated runner or image.
 IDLE_LIMIT = 20 * 3600
 LOG_BYTES = 20_000_000
+# The snapshot of main's builds: each job's VM gets a private copy of it as its cache disk (README.md).
+CACHE = STATE + "/store/cache/trusted.raw"
+CACHE_BYTES = 100 << 30
 LOGS_KEPT = 50
 
 
@@ -44,6 +48,11 @@ def config():
         "NAME": "h1",
         "VCPUS": "12",
         "MEM_GB": "28",
+        # A job's cache disk becomes the snapshot when the job was a successful run of this workflow, started by a
+        # push to this branch of this repository.
+        "CACHE_REPO": "leanEthereum/leanVM",
+        "CACHE_BRANCH": "main",
+        "CACHE_WORKFLOW": ".github/workflows/lean.yml",
     }
     try:
         for line in open(ETC + "/config"):
@@ -55,10 +64,10 @@ def config():
     return conf
 
 
-def api(conf, method, path="", body=None):
+def github(method, path, body=None):
     token = open(ETC + "/token").read().strip()
     request = urllib.request.Request(
-        f"https://api.github.com/{conf['SCOPE']}/actions/runners{path}",
+        f"https://api.github.com/{path}",
         method=method,
         data=None if body is None else json.dumps(body).encode(),
         headers={
@@ -71,6 +80,43 @@ def api(conf, method, path="", body=None):
     with urllib.request.urlopen(request, timeout=30) as response:
         data = response.read()
     return json.loads(data) if data else None
+
+
+def api(conf, method, path="", body=None):
+    return github(method, f"{conf['SCOPE']}/actions/runners{path}", body)
+
+
+def ran_trusted_job(conf, name):
+    """Whether GitHub says the runner `name` ran a job whose builds the snapshot may keep: a successful job of the
+    workflow, in a run a push to the branch started, on a commit that is in the branch. Nothing the VM says counts."""
+    repo, branch, workflow = conf["CACHE_REPO"], conf["CACHE_BRANCH"], conf["CACHE_WORKFLOW"]
+    if not repo:
+        return False
+    for _ in range(12):
+        waiting = False
+        runs = github("GET", f"repos/{repo}/actions/runs?branch={branch}&event=push&per_page=10")["workflow_runs"]
+        for run in runs:
+            if (run["event"], run["head_branch"], run["path"]) != ("push", branch, workflow):
+                continue
+            if run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo:
+                continue
+            for job in github("GET", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
+                if job.get("runner_name") != name:
+                    continue
+                if job["status"] != "completed":
+                    waiting = True
+                    break
+                if job["conclusion"] != "success":
+                    return False
+                # A tag or a deleted branch of the same name does not pass: the commit is the branch's or behind it.
+                compared = github("GET", f"repos/{repo}/compare/{run['head_sha']}...{branch}")
+                return compared["status"] in ("ahead", "identical")
+            if waiting:
+                break
+        if not waiting:
+            return False
+        time.sleep(10)
+    return False
 
 
 def runner_state(conf, runner):
@@ -100,9 +146,21 @@ def remove_old_images():
             os.remove(path)
 
 
-def cleanup(name=None):
-    """Ends the VM and removes all it wrote, keeping its console's first bytes as `name`'s log."""
+def cleanup(name=None, keep_cache=False):
+    """Ends the VM and removes all it wrote, keeping its console's first bytes as `name`'s log and, with
+    `keep_cache`, its cache disk as the new snapshot."""
     subprocess.run(["systemctl", "stop", UNIT], capture_output=True)
+    if keep_cache:
+        # The VM's user owned this file, in a folder it cannot write: a regular file with one name, or nothing.
+        disk = JOB + "/cache.raw"
+        try:
+            info = os.lstat(disk)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                os.chown(disk, 0, 0)
+                os.chmod(disk, 0o600)
+                os.replace(disk, CACHE)
+        except OSError as error:
+            log("the builds were not kept:", error)
     # What the VM left in the connection table would count against the next one.
     subprocess.run(["conntrack", "-D", "-s", "172.31.250.2"], capture_output=True)
     if name:
@@ -113,7 +171,7 @@ def cleanup(name=None):
                 kept.write(console.read(LOG_BYTES))
         except OSError:
             pass
-    for file in ("disk.qcow2", "config", "console.log"):
+    for file in ("disk.qcow2", "config", "console.log", "cache.raw"):
         try:
             os.remove(f"{JOB}/{file}")
         except FileNotFoundError:
@@ -137,6 +195,16 @@ def start_vm(conf, text, limit):
     shutil.chown(console, "ghrunner", "ghrunner")
     shutil.chown(extra, "root", "ghrunner")
     os.chmod(disk, 0o600)
+    # The cache disk: an instant copy (reflink) of the snapshot, the VM's own to write. The first one is empty.
+    if not os.path.exists(CACHE):
+        with open(CACHE + ".new", "wb") as file:
+            file.truncate(CACHE_BYTES)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "ghcache", CACHE + ".new"], check=True)
+        os.replace(CACHE + ".new", CACHE)
+    cache = JOB + "/cache.raw"
+    subprocess.run(["cp", "--reflink=always", CACHE, cache], check=True)
+    shutil.chown(cache, "ghrunner", "ghrunner")
+    os.chmod(cache, 0o600)
     vm = subprocess.Popen(
         [LIB + "/run-vm.sh", UNIT, "ghrunner", "ghr-tap0", "52:54:00:67:68:01", conf["VCPUS"], conf["MEM_GB"],
          str(limit), JOB]
@@ -207,7 +275,7 @@ def loop(conf):
             log(problem)
             time.sleep(300)
             continue
-        name = f"{conf['NAME']}-{secrets.token_hex(4)}"
+        name = f"{conf['NAME']}-{secrets.token_hex(8)}"
         try:
             made = api(
                 conf,
@@ -226,12 +294,16 @@ def loop(conf):
             time.sleep(120)
             continue
         started = time.time()
+        keep = False
         try:
-            log("runner", name, "ended:", serve(conf, runner, name, jit))
+            reason = serve(conf, runner, name, jit)
+            # Only a VM that ended by itself left its cache disk whole.
+            keep = reason == "the VM powered off" and ran_trusted_job(conf, name)
+            log("runner", name, "ended:", reason + (", its builds kept" if keep else ""))
         except Exception as error:
             log("runner", name, "failed:", error)
         finally:
-            cleanup(name)
+            cleanup(name, keep)
             try:
                 api(conf, "DELETE", f"/{runner}")
             except Exception:

@@ -8,7 +8,7 @@ lib=/usr/local/lib/gh-runner state=/var/lib/gh-runner
 # needrestart would restart the host's own services after an install.
 apt-get update -q
 NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-    conntrack genisoimage gpgv qemu-system-x86 qemu-utils ubuntu-keyring
+    conntrack genisoimage gpgv qemu-system-x86 qemu-utils ubuntu-keyring xfsprogs
 # One account for a job's VM, another for the image build's: neither can touch the other's files or network link.
 for user in ghrunner ghbuild; do
     id "$user" > /dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$user"

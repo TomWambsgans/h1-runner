@@ -2,6 +2,15 @@
 # In the VM, at boot: runs the one job its `jitcfg` disk configures, then powers off.
 session="XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus"
 jit=$(tr -d '\000\n' < /dev/disk/by-id/virtio-jitcfg 2> /dev/null)
+# The runner's cache disk, at /cache: the builds main's last successful run left (README.md). A filesystem that
+# does not mount is made again, empty.
+disk=/dev/disk/by-id/virtio-ghcache
+if [ -e "$disk" ]; then
+    mkdir -p /cache
+    mount -o noatime,nodev,nosuid,discard "$disk" /cache 2> /dev/null \
+        || { mkfs.ext4 -q -F -m 0 -L ghcache "$disk" && mount -o noatime,nodev,nosuid,discard "$disk" /cache; } \
+        || rmdir /cache
+fi
 case $jit in
     '') echo "gh-job: no configuration" ;;
     SELFTEST*) /usr/local/sbin/gh-selftest ${jit#SELFTEST} ;;

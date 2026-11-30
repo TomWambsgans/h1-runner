@@ -1,6 +1,6 @@
 #!/bin/sh
 # What the VMs run on (README.md): one routed tap per VM, the firewall, and a filesystem of fixed size that holds
-# everything a VM writes. Idempotent.
+# everything a VM writes and the snapshot of main's builds. Idempotent.
 set -eu
 state=/var/lib/gh-runner
 uplink=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
@@ -17,13 +17,19 @@ tap ghr-tap1 ghbuild 172.31.250.5/30
 nft -D "uplink=$uplink" -f /usr/local/lib/gh-runner/firewall.nft
 sysctl -q -w net.ipv4.ip_forward=1
 
-# Formatted at every mount: nothing in it outlives a VM.
+# XFS, whose reflinks make a job's cache disk an instant private copy of the snapshot. Only the snapshot (`cache/`)
+# outlives a VM: a mount empties the rest.
 if ! mountpoint -q "$state/store"; then
-    [ -e "$state/store.img" ] || truncate -s 60G "$state/store.img"
+    losetup -j "$state/store.img" 2> /dev/null | cut -d: -f1 | xargs -r losetup -d
+    if [ "$(blkid -o value -s TYPE "$state/store.img" 2> /dev/null)" != xfs ]; then
+        rm -f "$state/store.img"
+        truncate -s 140G "$state/store.img"
+        mkfs.xfs -q -m reflink=1 "$state/store.img"
+    fi
     chmod 600 "$state/store.img"
-    losetup -j "$state/store.img" | cut -d: -f1 | xargs -r losetup -d
-    mkfs.ext4 -q -F -m 0 "$state/store.img"
     dev=$(losetup --find --show --direct-io=on "$state/store.img")
     mount -o nodev,nosuid,noexec,discard "$dev" "$state/store"
+    rm -rf "$state/store/job" "$state/store/build"
     install -d "$state/store/job" "$state/store/build"
+    install -d -m 700 "$state/store/cache"
 fi
