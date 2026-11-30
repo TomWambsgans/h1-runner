@@ -27,7 +27,8 @@ disk=$build/disk.qcow2 seed=$build/config console=$build/console.log
 systemctl stop gh-runner-image-vm 2> /dev/null || true
 rm -f "$disk" "$seed" "$console"
 qemu-img convert -O qcow2 "$img" "$disk"
-qemu-img resize -q "$disk" 48G
+# More than the store holds: a job's swap file takes room in the VM's filesystem and none on the host until used.
+qemu-img resize -q "$disk" 80G
 version=$(python3 -I "$lib/make-seed.py" "$seed" "$nonce")
 : > "$console"
 chown ghbuild:ghbuild "$disk" "$console"

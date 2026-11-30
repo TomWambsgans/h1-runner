@@ -1,9 +1,10 @@
 #!/bin/sh
 # In the VM, at boot: runs the one job its `jitcfg` disk configures, then powers off.
+session="XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus"
 jit=$(tr -d '\000\n' < /dev/disk/by-id/virtio-jitcfg 2> /dev/null)
 case $jit in
     '') echo "gh-job: no configuration" ;;
     SELFTEST*) /usr/local/sbin/gh-selftest ${jit#SELFTEST} ;;
-    *) cd /opt/actions-runner && sudo -u runner -H ./run.sh --jitconfig "$jit" ;;
+    *) cd /opt/actions-runner && sudo -u runner -H env $session ./run.sh --jitconfig "$jit" ;;
 esac
 systemctl --no-block poweroff

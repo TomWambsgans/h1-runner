@@ -14,6 +14,8 @@ apt-get install -y -q --no-install-recommends \
 useradd --create-home --uid 1001 --shell /bin/bash runner
 echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
 chmod 440 /etc/sudoers.d/runner
+# Its systemd user session exists from boot, as on GitHub's runners: a job can make scopes (`systemd-run --user`).
+loginctl enable-linger runner
 
 install -d -o runner -g runner /opt/actions-runner
 curl -fsSL -o /tmp/runner.tgz \
