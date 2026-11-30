@@ -29,9 +29,9 @@ The supervisor starts once it has a token:
 ssh h1 'cat > /etc/gh-runner/token && chmod 600 /etc/gh-runner/token && systemctl restart gh-runner'
 ```
 
-The token: a fine-grained token on the organization `leanEthereum` with the organization permission *Self-hosted runners*, read and write, and nothing else. It creates and removes runners, and whoever steals it can register a runner that receives h1's jobs. It expires: the runner then stops, and `journalctl -u gh-runner` says "GitHub gave no runner". `leanEthereum` is on GitHub's Free plan, which has only the Default runner group (id 1): in *Settings, Actions, Runner groups, Default*, limit it to the repository `leanVM` and allow public repositories.
+The token: a fine-grained token on the organization `leanEthereum` with the organization permission *Self-hosted runners*, read and write, and nothing else. It creates and removes runners, and whoever steals it can register a runner that receives h1's jobs. It expires: the runner then stops, and `journalctl -u gh-runner` says "GitHub gave no runner". The runner is in its own runner group, `h1` (id 7, `GROUP_ID=7` in the config), limited to the repository `leanVM` with public repositories allowed. The Default group holds other runners of the organization and stays as it is. The token itself can create such a group: `POST /orgs/leanEthereum/actions/runner-groups` with `visibility: selected`, `selected_repository_ids` and `allows_public_repositories: true`.
 
-`/etc/gh-runner/config` (optional, `KEY=value` lines) overrides `SCOPE` (`orgs/leanEthereum`), `GROUP_ID` (the runner group, `1`), `LABELS` (`self-hosted,linux,x64,h1`), `NAME`, `VCPUS`, `MEM_GB`. `SCOPE=repos/leanEthereum/leanVM` makes a repository runner, but its token needs *Administration*, which also deletes the repository and changes its settings: do not put that one on h1.
+`/etc/gh-runner/config` (optional, `KEY=value` lines) overrides `SCOPE` (`orgs/leanEthereum`), `GROUP_ID` (the runner group, `1` unless set), `LABELS` (`self-hosted,linux,x64,h1`), `NAME`, `VCPUS`, `MEM_GB`. `SCOPE=repos/leanEthereum/leanVM` makes a repository runner, but its token needs *Administration*, which also deletes the repository and changes its settings: do not put that one on h1.
 
 ## Using it in a workflow
 
