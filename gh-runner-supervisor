@@ -236,7 +236,8 @@ def loop(conf):
                 api(conf, "DELETE", f"/{runner}")
             except Exception:
                 pass
-        if time.time() - started < 120:
+        # A VM that ends at once ran no job: something is wrong, and the next one waits. A short job is no reason to.
+        if time.time() - started < 20:
             time.sleep(60)
 
 
