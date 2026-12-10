@@ -25,17 +25,20 @@ sudo -u runner tar -xzf /tmp/runner.tgz -C /opt/actions-runner
 rm /tmp/runner.tgz
 /opt/actions-runner/bin/installdependencies.sh
 
-# Every job VM has the same address; cloud-init, which set the build's, is off from now on.
-cat > /etc/netplan/01-gh.yaml << 'EOF'
-network:
-  version: 2
-  ethernets:
-    nic:
-      match: { name: "en*" }
-      addresses: [172.31.250.2/30]
-      routes: [{ to: default, via: 172.31.250.1 }]
-      nameservers: { addresses: [1.1.1.1, 9.9.9.9] }
-EOF
+# A job VM takes the address of its link (net-up.sh) from its network card's: the card on link N is
+# 52:54:00:67:68:(N + 1). Only one entry matches a VM's card; the metrics differ because netplan refuses the same
+# default route twice. cloud-init, which set the build's, is off from now on.
+{
+    printf 'network:\n  version: 2\n  ethernets:\n'
+    link=0
+    while [ "$link" -lt 16 ]; do
+        printf '    link%d:\n      match: { macaddress: "52:54:00:67:68:%02x" }\n' "$link" "$((link + 1))"
+        printf '      addresses: [172.31.250.%d/30]\n' "$((4 * link + 2))"
+        printf '      routes: [{ to: default, via: 172.31.250.%d, metric: %d }]\n' "$((4 * link + 1))" "$((link + 100))"
+        printf '      nameservers: { addresses: [1.1.1.1, 9.9.9.9] }\n'
+        link=$((link + 1))
+    done
+} > /etc/netplan/01-gh.yaml
 chmod 600 /etc/netplan/01-gh.yaml
 rm -f /etc/netplan/50-cloud-init.yaml
 touch /etc/cloud/cloud-init.disabled

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Keeps one GitHub Actions runner waiting, each in a fresh VM that runs one job and is deleted (README.md).
+"""Keeps one GitHub Actions runner waiting in each slot, each in a fresh VM that runs one job and is deleted
+(README.md).
 
-Without arguments it loops. `--jit-stdin` runs one VM on a JIT configuration read from stdin, with no token on this
-machine. `--selftest [HOST_IP...]` boots one VM that reports what a job can reach."""
+Without arguments it loops, one thread per slot (`SLOTS`). `--jit-stdin` runs one VM on a JIT configuration read from
+stdin, with no token on this machine. `--selftest [HOST_IP...]` boots one VM that reports what a job can reach.
+Both use the first slot, or slot N after `--slot N`."""
 import fcntl
 import glob
 import json
@@ -13,17 +15,17 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 
 LIB = "/usr/local/lib/gh-runner"
 STATE = "/var/lib/gh-runner"
-# Root's folder: the VM's user writes the files it owns in it and can add or replace none.
-JOB = STATE + "/store/job"
 LOGS = "/var/log/gh-runner"
 ETC = "/etc/gh-runner"
-UNIT = "gh-runner-vm"
+# The image (guest/provision.sh) knows the addresses of this many links: every slot's, and the image build's.
+LINKS = 16
 # The store grows to its full size at most: no VM starts unless the host has room for that, and this much more.
 MARGIN = 6 << 30
 JOB_LIMIT = 6 * 3600 + 1800
@@ -33,7 +35,13 @@ LOG_BYTES = 20_000_000
 # The snapshot of main's builds: each job's VM gets a private copy of it as its cache disk (README.md).
 CACHE = STATE + "/store/cache/trusted.raw"
 CACHE_BYTES = 100 << 30
+# The number of the workflow run whose builds the snapshot holds.
+CACHE_RUN = STATE + "/store/cache/trusted.run"
 LOGS_KEPT = 50
+# Held by the slot that changes what the slots share: the snapshot, the kept logs and the old images.
+SHARED = threading.Lock()
+# Set when the supervisor is told to stop: every slot then ends its VM and removes its runner.
+STOP = threading.Event()
 
 
 def log(*words):
@@ -48,6 +56,11 @@ def config():
         "NAME": "h1",
         "VCPUS": "12",
         "MEM_GB": "28",
+        # The host's CPUs that a VM runs on, and what QEMU may use on top of the VM's memory.
+        "CPUS": "2-7,10-15",
+        "MEM_SLACK_GB": "2",
+        # How many VMs wait for a job at once. `KEY_N=value` is the setting `KEY` of slot N alone (the first is 0).
+        "SLOTS": "1",
         # A job's cache disk becomes the snapshot when it was this job of this workflow, with success, in a run a
         # push to this branch of this repository started.
         "CACHE_REPO": "leanEthereum/leanVM",
@@ -63,6 +76,27 @@ def config():
     except FileNotFoundError:
         pass
     return conf
+
+
+class Slot:
+    """One VM at a time: its folder, unit, account, network link and settings. The first slot has what the only
+    one had. Link 1 is the image build's (net-up.sh), so slot N has link N + 1."""
+
+    def __init__(self, conf, number):
+        self.number = number
+        suffix = str(number) if number else ""
+        self.link = number + 1 if number else 0
+        # Root's folder: the VM's user writes the files it owns in it and can add or replace none.
+        self.job = f"{STATE}/store/job{suffix}"
+        self.unit = f"gh-runner-vm{suffix}"
+        # An account of its own: a VM that broke out of QEMU reads no other slot's disks and opens no other link.
+        self.user = f"ghrunner{suffix}"
+        self.tap = f"ghr-tap{self.link}"
+        self.mac = f"52:54:00:67:68:{self.link + 1:02x}"
+        self.address = f"172.31.250.{4 * self.link + 2}"
+        self.conf = {key: conf.get(f"{key}_{number}", value) for key, value in conf.items()}
+        # The slot shows in the runner's name, and so in GitHub's record of the job.
+        self.name = self.conf["NAME"] + (f"-{number}" if number else "")
 
 
 def github(method, path, body=None):
@@ -88,13 +122,13 @@ def api(conf, method, path="", body=None):
 
 
 def why_not_kept(conf, name):
-    """None when GitHub says the snapshot may keep the builds of the runner `name`, else why not. It may when the
-    runner ran the job (`CACHE_JOB`) of the workflow, with success, in a run that a push to the branch started,
-    on a commit that was lately the branch's tip. Nothing the VM says counts, and a tag named as the branch does
-    not pass: its commit was never the branch's tip, unless it is the branch's own."""
+    """`(None, the run's number)` when GitHub says the snapshot may keep the builds of the runner `name`, else
+    `(why not, 0)`. It may when the runner ran the job (`CACHE_JOB`) of the workflow, with success, in a run that
+    a push to the branch started, on a commit that was lately the branch's tip. Nothing the VM says counts, and a
+    tag named as the branch does not pass: its commit was never the branch's tip, unless it is the branch's own."""
     repo, branch, workflow = conf["CACHE_REPO"], conf["CACHE_BRANCH"], conf["CACHE_WORKFLOW"]
     if not repo:
-        return "no snapshot is kept"
+        return "no snapshot is kept", 0
     file = workflow.rsplit("/", 1)[-1]
     runs = github("GET", f"repos/{repo}/actions/workflows/{file}/runs?branch={branch}&event=push&per_page=15")
     for run in runs["workflow_runs"]:
@@ -106,40 +140,70 @@ def why_not_kept(conf, name):
             if job.get("runner_name") != name:
                 continue
             if job["name"] != conf["CACHE_JOB"]:
-                return f"its job was {job['name']}"
+                return f"its job was {job['name']}", 0
             if job["status"] != "completed":
-                return WAIT
+                return WAIT, 0
             if job["conclusion"] != "success":
-                return f"its job ended in {job['conclusion']}"
+                return f"its job ended in {job['conclusion']}", 0
             tips = github("GET", f"repos/{repo}/activity?ref=refs/heads/{branch}&per_page=30")
             if not any(tip["ref"] == f"refs/heads/{branch}" and tip["after"] == run["head_sha"] for tip in tips):
-                return "its commit was not lately the branch's tip"
-            return None
-    return f"it ran no job of {file} on a push to {branch}"
+                return "its commit was not lately the branch's tip", 0
+            return None, run["run_number"]
+    return f"it ran no job of {file} on a push to {branch}", 0
 
 
 WAIT = "GitHub has not recorded its job's end"
 
 
 def keeps_builds(conf, name):
-    """Whether the snapshot keeps the runner's builds (`why_not_kept`), asking again while GitHub is behind."""
+    """The number of the run whose builds the snapshot may keep (`why_not_kept`), or 0, asking again while GitHub
+    is behind."""
     why = WAIT
     for _ in range(12):
         try:
-            why = why_not_kept(conf, name)
+            why, run = why_not_kept(conf, name)
         except Exception as error:
             why = f"{WAIT}: {error}"
         if why is None:
             # A full store may have lost writes that the job did not see.
             free = shutil.disk_usage(STATE + "/store").free
             if free >= 4 << 30:
-                return True
+                return run
             why = f"the store has {free >> 20} MiB left"
-        if not why.startswith(WAIT):
+        if not why.startswith(WAIT) or STOP.wait(10):
             break
-        time.sleep(10)
     log("runner", name, "builds not kept:", why)
-    return False
+    return 0
+
+
+def keep_cache(slot, name, run):
+    """Makes the cache disk of the slot's VM, which powered off, the snapshot. Not when the snapshot holds the
+    builds of the same run or of a later one: two slots' jobs end in either order."""
+    subprocess.run(["systemctl", "stop", slot.unit], capture_output=True)
+    disk = slot.job + "/cache.raw"
+    with SHARED:
+        try:
+            held = int(open(CACHE_RUN).read())
+        except (OSError, ValueError):
+            held = 0
+        if os.path.exists(CACHE) and run <= held:
+            log("runner", name, f"builds not kept: the snapshot holds those of run {held}, and its run is {run}")
+            return False
+        try:
+            # The VM's user owned this file, in a folder it cannot write: a regular file with one name, or nothing.
+            info = os.lstat(disk)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError(f"{disk} is not a regular file with one name")
+            os.chown(disk, 0, 0)
+            os.chmod(disk, 0o600)
+            os.replace(disk, CACHE)
+            with open(CACHE_RUN + ".new", "w") as file:
+                file.write(f"{run}\n")
+            os.replace(CACHE_RUN + ".new", CACHE_RUN)
+        except OSError as error:
+            log("runner", name, "builds not kept:", error)
+            return False
+    return True
 
 
 def runner_state(conf, runner):
@@ -169,99 +233,94 @@ def remove_old_images():
             os.remove(path)
 
 
-def cleanup(name=None, keep_cache=False):
-    """Ends the VM and removes all it wrote, keeping its console's first bytes as `name`'s log and, with
-    `keep_cache`, its cache disk as the new snapshot."""
-    subprocess.run(["systemctl", "stop", UNIT], capture_output=True)
-    if keep_cache:
-        # The VM's user owned this file, in a folder it cannot write: a regular file with one name, or nothing.
-        disk = JOB + "/cache.raw"
-        try:
-            info = os.lstat(disk)
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                os.chown(disk, 0, 0)
-                os.chmod(disk, 0o600)
-                os.replace(disk, CACHE)
-        except OSError as error:
-            log("the builds were not kept:", error)
+def cleanup(slot, name=None):
+    """Ends the slot's VM and removes all it wrote, keeping its console's first bytes as `name`'s log."""
+    subprocess.run(["systemctl", "stop", slot.unit], capture_output=True)
     # What the VM left in the connection table would count against the next one.
-    subprocess.run(["conntrack", "-D", "-s", "172.31.250.2"], capture_output=True)
+    subprocess.run(["conntrack", "-D", "-s", slot.address], capture_output=True)
     if name:
         try:
             # The VM's user owns this file: read it as a regular file, never through a link.
-            source = os.open(JOB + "/console.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            source = os.open(slot.job + "/console.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(source, "rb") as console, open(f"{LOGS}/{name}.log", "wb") as kept:
                 kept.write(console.read(LOG_BYTES))
         except OSError:
             pass
     for file in ("disk.qcow2", "config", "console.log", "cache.raw"):
         try:
-            os.remove(f"{JOB}/{file}")
+            os.remove(f"{slot.job}/{file}")
         except FileNotFoundError:
             pass
-    for path in sorted(glob.glob(LOGS + "/*.log"), key=os.path.getmtime)[:-LOGS_KEPT]:
-        os.remove(path)
-    remove_old_images()
+    with SHARED:
+        for path in sorted(glob.glob(LOGS + "/*.log"), key=os.path.getmtime)[:-LOGS_KEPT]:
+            os.remove(path)
+        remove_old_images()
 
 
-def start_vm(conf, text, limit):
-    """A VM on a fresh disk over the current image, with `text` on its configuration disk."""
-    cleanup()
+def start_vm(slot, text, limit):
+    """The slot's VM on a fresh disk over the current image, with `text` on its configuration disk."""
+    cleanup(slot)
+    conf = slot.conf
     base = os.path.realpath(STATE + "/base.qcow2")
-    disk, extra, console = JOB + "/disk.qcow2", JOB + "/config", JOB + "/console.log"
+    disk, extra, console = slot.job + "/disk.qcow2", slot.job + "/config", slot.job + "/console.log"
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, disk], check=True)
     data = text.encode()
     for path, mode, content in ((extra, 0o640, data + bytes(-len(data) % 512)), (console, 0o600, b"")):
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode), "wb") as file:
             file.write(content)
-    shutil.chown(disk, "ghrunner", "ghrunner")
-    shutil.chown(console, "ghrunner", "ghrunner")
-    shutil.chown(extra, "root", "ghrunner")
+    shutil.chown(disk, slot.user, slot.user)
+    shutil.chown(console, slot.user, slot.user)
+    shutil.chown(extra, "root", slot.user)
     os.chmod(disk, 0o600)
     # The cache disk: an instant copy (reflink) of the snapshot, the VM's own to write. The first one is empty.
     # Without it (a store that is not XFS, or full) the VM runs all the same, and its job builds from nothing.
-    cache = JOB + "/cache.raw"
+    cache = slot.job + "/cache.raw"
     try:
-        if not os.path.exists(CACHE):
-            with open(os.open(CACHE + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
-                file.truncate(CACHE_BYTES)
-            subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "ghcache", CACHE + ".new"], check=True)
-            os.replace(CACHE + ".new", CACHE)
-        subprocess.run(["cp", "--reflink=always", CACHE, cache], check=True)
-        shutil.chown(cache, "ghrunner", "ghrunner")
+        with SHARED:
+            if not os.path.exists(CACHE):
+                with open(os.open(CACHE + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
+                    file.truncate(CACHE_BYTES)
+                subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "ghcache", CACHE + ".new"], check=True)
+                os.replace(CACHE + ".new", CACHE)
+            subprocess.run(["cp", "--reflink=always", CACHE, cache], check=True)
+        shutil.chown(cache, slot.user, slot.user)
         os.chmod(cache, 0o600)
     except (OSError, subprocess.CalledProcessError) as error:
         log("no cache disk:", error)
         if os.path.exists(cache):
             os.remove(cache)
     vm = subprocess.Popen(
-        [LIB + "/run-vm.sh", UNIT, "ghrunner", "ghr-tap0", "52:54:00:67:68:01", conf["VCPUS"], conf["MEM_GB"],
-         str(limit), JOB]
+        [LIB + "/run-vm.sh", slot.unit, slot.user, slot.tap, slot.mac, conf["VCPUS"], conf["MEM_GB"],
+         str(limit), slot.job, conf["CPUS"], conf["MEM_SLACK_GB"]]
     )
     return base, vm
 
 
-def once(conf, text, name, limit):
+def once(slot, text, name, limit):
     try:
-        _, vm = start_vm(conf, text, limit)
+        _, vm = start_vm(slot, text, limit)
         vm.wait()
     finally:
-        cleanup(name)
+        cleanup(slot, name)
     return f"{LOGS}/{name}.log"
 
 
-def serve(conf, runner, name, jit):
+def serve(slot, runner, name, jit):
     """One runner's VM, until its job is over. Returns why it ended."""
+    conf = slot.conf
     started = time.time()
-    base, vm = start_vm(conf, jit, IDLE_LIMIT + JOB_LIMIT + 600)
+    base, vm = start_vm(slot, jit, IDLE_LIMIT + JOB_LIMIT + 600)
     log("runner", name, "waits for a job")
     busy_since = gone_since = None
     while True:
         try:
             vm.wait(timeout=30)
-            return "the VM powered off"
+            # A VM that the stopping supervisor ended did not power off by itself.
+            return "the supervisor stops" if STOP.is_set() else "the VM powered off"
         except subprocess.TimeoutExpired:
             pass
+        if STOP.is_set():
+            return "the supervisor stops"
         if not firewall():
             return "the firewall is gone"
         state, now = runner_state(conf, runner), time.time()
@@ -289,11 +348,13 @@ def serve(conf, runner, name, jit):
                     pass
 
 
-def loop(conf):
-    while True:
+def loop(slot):
+    conf = slot.conf
+    while not STOP.is_set():
         if os.path.exists(ETC + "/paused"):
-            remove_old_images()
-            time.sleep(30)
+            with SHARED:
+                remove_old_images()
+            STOP.wait(30)
             continue
         problem = (
             "no image yet: run build-image.sh" * (not os.path.exists(STATE + "/base.qcow2"))
@@ -302,9 +363,9 @@ def loop(conf):
         )
         if problem:
             log(problem)
-            time.sleep(300)
+            STOP.wait(300)
             continue
-        name = f"{conf['NAME']}-{secrets.token_hex(8)}"
+        name = f"{slot.name}-{secrets.token_hex(8)}"
         try:
             made = api(
                 conf,
@@ -320,44 +381,83 @@ def loop(conf):
             runner, jit = made["runner"]["id"], made["encoded_jit_config"]
         except Exception as error:
             log("GitHub gave no runner:", error)
-            time.sleep(120)
+            STOP.wait(120)
             continue
         started = time.time()
-        keep = False
         try:
-            reason = serve(conf, runner, name, jit)
+            reason = serve(slot, runner, name, jit)
             # Only a VM that ended by itself left its cache disk whole.
-            keep = reason == "the VM powered off" and keeps_builds(conf, name)
+            run = keeps_builds(conf, name) if reason == "the VM powered off" else 0
+            keep = bool(run) and keep_cache(slot, name, run)
             log("runner", name, "ended:", reason + (", its builds kept" if keep else ""))
         except Exception as error:
             log("runner", name, "failed:", error)
         finally:
-            cleanup(name, keep)
+            cleanup(slot, name)
             try:
                 api(conf, "DELETE", f"/{runner}")
             except Exception:
                 pass
         # A VM that ends at once ran no job: something is wrong, and the next one waits. A short job is no reason to.
         if time.time() - started < 20:
-            time.sleep(60)
+            STOP.wait(60)
+
+
+def work(slot):
+    """The slot's loop, started again after an error: the other slots' jobs go on."""
+    while not STOP.is_set():
+        try:
+            loop(slot)
+        except Exception as error:
+            log("slot", slot.number, "failed:", error)
+            STOP.wait(60)
+
+
+def run(slots):
+    """Every slot's loop in a thread of its own, until SIGTERM: each slot then ends its VM and removes its runner."""
+    signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    # A VM that an earlier supervisor left, also in a slot that the config no longer has.
+    subprocess.run(["systemctl", "stop", "gh-runner-vm*"], capture_output=True)
+    threads = [threading.Thread(target=work, args=(slot,)) for slot in slots]
+    for thread in threads:
+        thread.start()
+    STOP.wait()
+    for slot in slots:
+        subprocess.run(["systemctl", "stop", slot.unit], capture_output=True)
+    for thread in threads:
+        thread.join()
 
 
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    args = sys.argv[1:]
+    conf = config()
+    try:
+        number = 0
+        if args[:1] == ["--slot"]:
+            number, args = int(args[1]), args[2:]
+        slots = [Slot(conf, n) for n in range(int(conf["SLOTS"]))]
+        slot = slots[number]
+    except (IndexError, ValueError):
+        sys.exit(f"`--slot N` takes one of the {conf['SLOTS']} slots (SLOTS), from 0")
+    if not 0 < len(slots) < LINKS or number < 0:
+        sys.exit(f"SLOTS is from 1 to {LINKS - 1}")
     lock = open("/run/gh-runner.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit("another gh-runner-supervisor holds the job VM")
-    conf = config()
-    if sys.argv[1:2] == ["--jit-stdin"]:
-        print("console:", once(conf, sys.stdin.read().strip(), "manual-" + secrets.token_hex(4), JOB_LIMIT))
-    elif sys.argv[1:2] == ["--selftest"]:
-        path = once(conf, " ".join(["SELFTEST"] + sys.argv[2:]), "selftest-" + secrets.token_hex(4), 600)
+        sys.exit("another gh-runner-supervisor holds the job VMs")
+    if args[:1] == ["--jit-stdin"]:
+        print("console:", once(slot, sys.stdin.read().strip(), "manual-" + secrets.token_hex(4), JOB_LIMIT))
+    elif args[:1] == ["--selftest"]:
+        # The host's and the VM's end of every link, this slot's own included, then the addresses asked for.
+        links = [n * 4 + end for n in range(len(slots) + 1) for end in (1, 2)]
+        tested = [f"172.31.250.{last}" for last in links] + args[1:]
+        path = once(slot, " ".join(["SELFTEST"] + tested), "selftest-" + secrets.token_hex(4), 600 + 30 * len(tested))
         lines = [line.strip() for line in open(path, errors="replace") if "SELFTEST " in line]
         print("\n".join(lines) if lines else f"no result: see {path}")
     else:
-        loop(conf)
+        run(slots)
 
 
 main()

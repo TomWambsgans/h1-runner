@@ -1,10 +1,12 @@
 [Unit]
-Description=GitHub Actions runner: one VM per job
+Description=GitHub Actions runner: one VM per job, in each slot
 Requires=gh-runner-net.service
 After=gh-runner-net.service
 ConditionPathExists=/etc/gh-runner/token
 
 [Service]
+# The links, accounts and folders of the slots that the config has now.
+ExecStartPre=/usr/local/lib/gh-runner/net-up.sh
 ExecStart=/usr/local/lib/gh-runner/gh-runner-supervisor
 KillMode=mixed
 TimeoutStopSec=90

@@ -1,5 +1,6 @@
 #!/bin/sh
-# In the VM (`gh-runner-supervisor --selftest HOST_IP...`): what a job can reach, one `SELFTEST` line each.
+# In the VM (`gh-runner-supervisor --selftest HOST_IP...`): what a job can reach, one `SELFTEST` line each. The
+# supervisor puts both ends of every VM's link before the addresses it was given.
 open() { nc -z -w 4 "$1" "$2" > /dev/null 2>&1 && echo open || echo closed; }
 say() { echo "SELFTEST $1: $2"; }
 say "resources" "$(nproc) cpus, $(free -g | awk 'NR==2{print $2}') GiB, $(df -h --output=avail / | tail -1 | tr -d ' ') free on /"
@@ -11,7 +12,7 @@ say "https://github.com" "$(curl -sS -m 15 -o /dev/null -w '%{http_code}' https:
 say "outbound ssh (github.com:22)" "$(open github.com 22)"
 say "outbound smtp (smtp.gmail.com:25)" "$(open smtp.gmail.com 25)"
 say "private range (10.0.0.1:80)" "$(open 10.0.0.1 80)"
-for ip in 172.31.250.1 172.31.250.5 172.31.250.6 "$@"; do
+for ip in "$@"; do
     for port in 22 80 443 2019 8000 8001 9123; do say "host $ip:$port" "$(open "$ip" "$port")"; done
 done
 say "done" "ok"

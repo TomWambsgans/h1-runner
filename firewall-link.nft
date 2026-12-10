@@ -1,0 +1,17 @@
+# One VM's link: net-up.sh adds this to firewall.nft once for each, with the link's number and the VM's address.
+# The chain is the link's own, and so are its limits: one VM cannot use up what another may send.
+table inet ghrunner {
+    chain vm_out@LINK@ {
+        oifname != $uplink drop
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+        ct state new limit rate over 200/second burst 400 packets drop
+        ct count over 4096 drop
+        limit rate over 25 mbytes/second burst 50 mbytes drop
+        tcp dport { 80, 443 } accept
+        ip daddr { 1.1.1.1, 9.9.9.9 } meta l4proto { tcp, udp } th dport 53 accept
+        drop
+    }
+    chain forward {
+        iifname "ghr-tap@LINK@" ip saddr @ADDRESS@ jump vm_out@LINK@
+    }
+}
